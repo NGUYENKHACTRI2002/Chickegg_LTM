@@ -1,3 +1,12 @@
+/**
+ * @file client/main.c
+ * @brief `controller` - chương trình dòng lệnh điều khiển chuồng gà (client).
+ *
+ * Menu chính: 1 Quản lý chuồng | 2 Quét thiết bị | 3 Điều khiển thiết bị | 4 Tổng quan chuồng.
+ * Mỗi lệnh gửi tới thiết bị là một kết nối TCP riêng (xem tcp_request).
+ *
+ * Cách chạy:  ./controller [thư_mục_dữ_liệu=data] [địa_chỉ_broadcast=255.255.255.255]
+ */
 #include "client/remote.h"
 #include "client/store.h"
 
@@ -8,7 +17,10 @@
 #include <string.h>
 #include <unistd.h>
 
-/* in-RAM tokens: one per device id */
+/**
+ * Token đăng nhập của một thiết bị, CHỈ giữ trong RAM (thoát chương trình là
+ * mất, phải CONNECT lại). Mỗi thiết bị có tối đa một mục.
+ */
 struct tkn {
     char dev_id[9];
     char ip[IP_MAX + 1];
@@ -20,8 +32,13 @@ static struct tkn tokens[CDEV_MAX];
 static int ntokens;
 
 static const char *g_dir = "data";
-static char g_bcast[IP_MAX + 1] = "127.255.255.255";
+static char g_bcast[IP_MAX + 1] = "255.255.255.255";
 
+
+/**
+ * @brief Đọc một dòng từ bàn phím và cắt bỏ '\n' ở cuối.
+ * @return độ dài dòng (có thể 0 nếu chỉ bấm Enter), hoặc -1 khi hết dữ liệu (EOF / Ctrl-D)
+ */
 static int read_line(char *buf, size_t sz)
 {
     if (fgets(buf, (int)sz, stdin) == NULL)
@@ -32,6 +49,7 @@ static int read_line(char *buf, size_t sz)
     return (int)n;
 }
 
+/** Tìm token đang giữ cho thiết bị; NULL nếu chưa CONNECT. */
 static struct tkn *tkn_for(const char *dev_id)
 {
     int i;
@@ -41,6 +59,7 @@ static struct tkn *tkn_for(const char *dev_id)
     return NULL;
 }
 
+/** Lưu (hoặc cập nhật) token + địa chỉ của thiết bị sau khi CONNECT thành công. */
 static void tkn_set(const char *dev_id, const char *ip, int port,
                     const char *token)
 {
@@ -60,6 +79,7 @@ static void tkn_set(const char *dev_id, const char *ip, int port,
     }
 }
 
+/** Đổi mã lỗi của giao thức (hoặc -1) thành câu tiếng Việt cho người dùng. */
 static const char *err_vi(int code)
 {
     switch (code) {
@@ -76,6 +96,7 @@ static const char *err_vi(int code)
     }
 }
 
+/** Menu "Quản lý chuồng": thêm / sửa / xóa chuồng; mỗi thay đổi được lưu ngay xuống đĩa. */
 static void menu_coops(struct store *s)
 {
     for (;;) {
@@ -124,13 +145,14 @@ static void menu_coops(struct store *s)
         }
         case '2':
         case '3': {
+            char choice = buf[0]; /* buf is reused below */
             printf("Số chuồng: ");
             if (read_line(buf, sizeof buf) < 0)
                 return;
             int sel = atoi(buf);
             struct coop *c = store_find_coop(s, sel);
             if (!c) { printf("Không có chuồng đó.\n"); break; }
-            if (buf[0] == '3') {
+            if (choice == '3') {
                 int j;
                 for (j = 0; j < s->ndevs; j++)
                     if (s->devs[j].coop_id == c->id)
@@ -167,10 +189,14 @@ static void menu_coops(struct store *s)
     }
 }
 
+/**
+ * Menu "Quét thiết bị": broadcast SCAN, liệt kê kết quả, rồi cho chọn một
+ * thiết bị để THÊM vào chuồng (hoặc XÓA nếu đã thêm trước đó).
+ */
 static void menu_scan(struct store *s)
 {
     struct found_dev found[FOUND_MAX];
-    int n = scan_devices(g_bcast, s->appid, found, FOUND_MAX);
+    int n = scan_devices(g_bcast, s->appid, found, FOUND_MAX); // g_bcast: 255.255.255.255
     if (n < 0) {
         printf("Không mở được socket quét.\n");
         return;
@@ -240,7 +266,11 @@ static void menu_scan(struct store *s)
         }
 }
 
-/* list all stored devices, prompt one, set *sel. returns 1 chosen, 0 none. */
+/**
+ * Liệt kê thiết bị đã lưu và cho người dùng chọn một.
+ * @param[out] out thiết bị được chọn
+ * @return 1 nếu đã chọn, 0 nếu không có / chọn 0 / hết dữ liệu
+ */
 static int pick_dev(struct store *s, struct cdev **out)
 {
     if (s->ndevs == 0) {
@@ -250,10 +280,8 @@ static int pick_dev(struct store *s, struct cdev **out)
     int i;
     for (i = 0; i < s->ndevs; i++) {
         struct cdev *d = &s->devs[i];
-        struct coop *c = store_find_coop(s, d->coop_id);
         printf("  %d. %s [%s] chuồng=%d %s:%d\n", i + 1, d->dev_id, d->type,
                d->coop_id, d->ip, d->port);
-        (void)c;
     }
     printf("Chọn thiết bị (0 = quay lại): ");
     char buf[64];
@@ -266,6 +294,7 @@ static int pick_dev(struct store *s, struct cdev **out)
     return 1;
 }
 
+/** CONNECT: hỏi mật khẩu, đăng nhập, nhận và lưu token (giữ trong RAM). */
 static void dev_connect(struct cdev *d, struct store *s)
 {
     char pass[PASS_MAX + 1];
@@ -286,6 +315,7 @@ static void dev_connect(struct cdev *d, struct store *s)
     printf("Thông tin: %s\n", resp + strlen(tok) + 1);
 }
 
+/** PASSWD: đổi mật khẩu. Thành công thì mọi token cũ của thiết bị bị hủy. */
 static void dev_change_pass(struct cdev *d)
 {
     struct tkn *t = tkn_for(d->dev_id);
@@ -299,6 +329,7 @@ static void dev_change_pass(struct cdev *d)
     printf("%s\n", code == 110 ? "Đã đổi mật khẩu." : err_vi(code));
 }
 
+/** INFO: xem trạng thái hiện tại của thiết bị (cần đã CONNECT). */
 static void dev_info(struct cdev *d)
 {
     struct tkn *t = tkn_for(d->dev_id);
@@ -312,6 +343,7 @@ static void dev_info(struct cdev *d)
         printf("Lỗi: %s\n", err_vi(code));
 }
 
+/** POWER: bật hoặc tắt nguồn thiết bị. */
 static void dev_power(struct cdev *d)
 {
     struct tkn *t = tkn_for(d->dev_id);
@@ -332,6 +364,7 @@ static void dev_power(struct cdev *d)
     printf("%s\n", code == 130 ? "Đã thực hiện." : err_vi(code));
 }
 
+/** SET: đổi thông số (tmax, tp1, schedule...) theo loại thiết bị; nhập dạng `k=v k=v`. */
 static void dev_set_params(struct cdev *d)
 {
     static const char *keys[][4] = {
@@ -374,6 +407,7 @@ static void dev_set_params(struct cdev *d)
     printf("%s\n", code == 140 ? "Đã cập nhật thông số." : err_vi(code));
 }
 
+/** ACT: điều khiển trực tiếp - START/STOP cho FAN/HEATER/MIST, NOW cho FEEDER/DRINKER. */
 static void dev_act(struct cdev *d)
 {
     struct tkn *t = tkn_for(d->dev_id);
@@ -397,6 +431,7 @@ static void dev_act(struct cdev *d)
     printf("%s\n", code == 160 ? "Đã thực hiện." : err_vi(code));
 }
 
+/** MODE AUTO: đưa FAN/HEATER/MIST trở lại chế độ tự động. */
 static void dev_auto(struct cdev *d)
 {
     struct tkn *t = tkn_for(d->dev_id);
@@ -412,6 +447,7 @@ static void dev_auto(struct cdev *d)
     printf("%s\n", code == 150 ? "Đã chuyển sang chế độ tự động." : err_vi(code));
 }
 
+/** Menu "Điều khiển thiết bị": chọn một thiết bị rồi thao tác (các mục hiện theo loại thiết bị). */
 static void menu_device(struct store *s)
 {
     struct cdev *d;
@@ -448,6 +484,171 @@ static void menu_device(struct store *s)
     }
 }
 
+/** Một dòng của màn tổng quan: kết quả INFO của một thiết bị đã được tóm tắt. */
+struct ov_row {
+    char text[160];
+};
+
+/**
+ * Dùng MỘT mật khẩu để CONNECT mọi thiết bị trong `idx` chưa có token.
+ * Thiết bị nào mật khẩu khác thì bị bỏ qua (vẫn hiện "chưa kết nối").
+ * @return số thiết bị kết nối thành công thêm
+ */
+static int overview_connect_all(struct store *s, const int *idx, int n,
+                                const char *pass)
+{
+    int i, ok = 0;
+    for (i = 0; i < n; i++) {
+        struct cdev *d = &s->devs[idx[i]];
+        char req[512], resp[480], tok[TOKEN_HEX + 1];
+        if (tkn_for(d->dev_id))
+            continue;
+        snprintf(req, sizeof req, "CONNECT %s %s %s", d->dev_id, s->appid, pass);
+        if (tcp_request(d->ip, d->port, req, resp, sizeof resp) == 100 &&
+            sscanf(resp, "%32s", tok) == 1) {
+            tkn_set(d->dev_id, d->ip, d->port, tok);
+            ok++;
+        }
+    }
+    return ok;
+}
+
+/**
+ * @brief Màn "Tổng quan chuồng": hỏi INFO của MỌI thiết bị trong chuồng rồi
+ *        gom lại một bảng (nhiệt độ/độ ẩm trung bình của các SENSOR, tổng
+ *        trứng, số thiết bị đang chạy) cùng một dòng cho mỗi thiết bị.
+ *
+ * Thiết bị chưa có token thì hỏi một mật khẩu chung để kết nối cả loạt.
+ */
+static void show_overview(struct store *s, const struct coop *c)
+{
+    static struct ov_row rows[CDEV_MAX];
+    int idx[CDEV_MAX], n = 0, i;
+    for (i = 0; i < s->ndevs; i++)
+        if (s->devs[i].coop_id == c->id)
+            idx[n++] = i;
+    if (n == 0) {
+        printf("Chuồng này chưa có thiết bị. Hãy quét và thêm thiết bị (mục 2).\n");
+        return;
+    }
+
+    int missing = 0;
+    for (i = 0; i < n; i++)
+        if (!tkn_for(s->devs[idx[i]].dev_id))
+            missing++;
+    if (missing > 0) {
+        printf("Có %d thiết bị chưa kết nối. Nhập mật khẩu để kết nối tất cả "
+               "(Enter = bỏ qua): ", missing);
+        char pass[PASS_MAX + 1];
+        if (read_line(pass, sizeof pass) > 0)
+            overview_connect_all(s, idx, n, pass);
+    }
+
+    double tsum = 0, hsum = 0;
+    long eggs = 0;
+    int nsens = 0, negg = 0, running = 0, offline = 0;
+    for (i = 0; i < n; i++) {
+        struct cdev *d = &s->devs[idx[i]];
+        struct tkn *t = tkn_for(d->dev_id);
+        char *out = rows[i].text;
+        size_t osz = sizeof rows[i].text;
+        if (!t) {
+            snprintf(out, osz, "chưa kết nối");
+            offline++;
+            continue;
+        }
+        char req[512], resp[480], v[64], pw[16];
+        cmd_join(req, sizeof req, d->dev_id, t->token, "INFO");
+        int code = tcp_request(d->ip, d->port, req, resp, sizeof resp);
+        if (code != 120) {
+            snprintf(out, osz, "%s", err_vi(code));
+            offline++;
+            continue;
+        }
+        info_get(resp, "power", pw, sizeof pw);
+        if (strcmp(pw, "OFF") == 0) {
+            snprintf(out, osz, "TẮT nguồn");
+            continue;
+        }
+        if (strcmp(d->type, "SENSOR") == 0) {
+            char hv[32];
+            info_get(resp, "temp", v, sizeof v);
+            info_get(resp, "hum", hv, sizeof hv);
+            snprintf(out, osz, "nhiệt độ %s °C, độ ẩm %s %%", v, hv);
+            tsum += atof(v);
+            hsum += atof(hv);
+            nsens++;
+        } else if (strcmp(d->type, "EGG") == 0) {
+            info_get(resp, "eggs", v, sizeof v);
+            snprintf(out, osz, "%s trứng", v);
+            eggs += atol(v);
+            negg++;
+        } else if (strcmp(d->type, "FEEDER") == 0 ||
+                   strcmp(d->type, "DRINKER") == 0) {
+            info_get(resp, "total", v, sizeof v);
+            snprintf(out, osz, "đã cấp tổng %s", v);
+        } else {                         /* FAN / HEATER / MIST */
+            char md[16], rn[8];
+            info_get(resp, "mode", md, sizeof md);
+            info_get(resp, "running", rn, sizeof rn);
+            int on = strcmp(rn, "1") == 0;
+            snprintf(out, osz, "%s (%s)", on ? "ĐANG CHẠY" : "dừng",
+                     strcmp(md, "AUTO") == 0 ? "tự động" : "thủ công");
+            if (on)
+                running++;
+        }
+    }
+
+    printf("\n== Tổng quan chuồng #%d: %s ==\n", c->id, c->name);
+    printf("  Gà: %d", c->count);
+    if (nsens)
+        printf("   Nhiệt độ: %.1f °C   Độ ẩm: %.1f %%", tsum / nsens, hsum / nsens);
+    else
+        printf("   Nhiệt độ: --   Độ ẩm: --");
+    if (negg)
+        printf("   Trứng: %ld", eggs);
+    else
+        printf("   Trứng: --");
+    printf("\n  Thiết bị: %d (đang chạy %d, chưa đọc được %d)\n", n, running,
+           offline);
+    for (i = 0; i < n; i++) {
+        struct cdev *d = &s->devs[idx[i]];
+        printf("    %-8s %-8s %s\n", d->dev_id, d->type, rows[i].text);
+    }
+}
+
+/** Menu "Tổng quan chuồng": chọn một chuồng rồi xem toàn bộ trạng thái trong một màn. */
+static void menu_overview(struct store *s)
+{
+    if (s->ncoops == 0) {
+        printf("Chưa có chuồng nào. Hãy thêm chuồng ở mục 1.\n");
+        return;
+    }
+    printf("\n-- Chọn chuồng --\n");
+    int i, j;
+    for (i = 0; i < s->ncoops; i++) {
+        int nd = 0;
+        for (j = 0; j < s->ndevs; j++)
+            if (s->devs[j].coop_id == s->coops[i].id)
+                nd++;
+        printf("  #%d %s (tb=%d)\n", s->coops[i].id, s->coops[i].name, nd);
+    }
+    printf("Số chuồng (0 = quay lại): ");
+    char buf[64];
+    if (read_line(buf, sizeof buf) < 0)
+        return;
+    int sel = atoi(buf);
+    if (sel <= 0)
+        return;
+    struct coop *c = store_find_coop(s, sel);
+    if (!c) {
+        printf("Không có chuồng đó.\n");
+        return;
+    }
+    show_overview(s, c);
+}
+
+/** Điểm vào: nạp dữ liệu (tạo App ID nếu chưa có) rồi chạy menu chính. */
 int main(int argc, char **argv)
 {
     if (argc > 1)
@@ -466,6 +667,7 @@ int main(int argc, char **argv)
         printf("  1. Quản lý chuồng\n");
         printf("  2. Quét thiết bị mạng\n");
         printf("  3. Điều khiển thiết bị\n");
+        printf("  4. Tổng quan chuồng\n");
         printf("  0. Thoát\n");
         char buf[8];
         if (read_line(buf, sizeof buf) < 0)
@@ -474,6 +676,7 @@ int main(int argc, char **argv)
         case '1': menu_coops(&s); break;
         case '2': menu_scan(&s); break;
         case '3': menu_device(&s); break;
+        case '4': menu_overview(&s); break;
         case '0': return 0;
         }
     }

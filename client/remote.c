@@ -1,3 +1,4 @@
+/** @file client/remote.c  Cài đặt quét UDP và gửi lệnh TCP; mô tả hàm xem client/remote.h. */
 #include "client/remote.h"
 
 #include "common/net.h"
@@ -19,14 +20,7 @@ int scan_devices(const char *broadcast_ip, const char *appid,
     if (fd < 0)
         return -1;
     int on = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
     setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof on);
-    struct sockaddr_in me;
-    memset(&me, 0, sizeof me);
-    me.sin_family = AF_INET;
-    me.sin_port = htons((uint16_t)SCAN_PORT);
-    me.sin_addr.s_addr = INADDR_ANY;
-    bind(fd, (struct sockaddr *)&me, sizeof me);
 
     struct sockaddr_in dst;
     memset(&dst, 0, sizeof dst);
@@ -41,7 +35,7 @@ int scan_devices(const char *broadcast_ip, const char *appid,
     struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     int n = 0;
-    for (;;) {
+    while(1) {
         char buf[300];
         struct sockaddr_in src;
         socklen_t sl = sizeof src;
@@ -149,5 +143,31 @@ int tcp_request(const char *ip, int port, const char *req,
 size_t cmd_join(char *dst, size_t sz, const char *devid,
                 const char *token, const char *rest)
 {
-    return (size_t)snprintf(dst, sz, "%s %s %s", devid, token, rest);
+    /* rest = "VERB[ args]" -> "VERB <dev> <token>[ args]" (server order) */
+    int vlen = (int)strcspn(rest, " ");
+    return (size_t)snprintf(dst, sz, "%.*s %s %s%s", vlen, rest, devid, token,
+                            rest + vlen);
+}
+
+int info_get(const char *info, const char *key, char *out, size_t sz)
+{
+    size_t klen = strlen(key);
+    const char *p = info;
+    while (*p) {
+        /* mỗi từ cách nhau bởi dấu cách: chỉ so khớp ở đầu từ */
+        if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            size_t n = strcspn(p + klen + 1, " ");
+            if (n >= sz)
+                n = sz - 1;
+            memcpy(out, p + klen + 1, n);
+            out[n] = '\0';
+            return 1;
+        }
+        p += strcspn(p, " ");
+        while (*p == ' ')
+            p++;
+    }
+    if (sz)
+        out[0] = '\0';
+    return 0;
 }
